@@ -1,0 +1,16 @@
+[package]
+name = "pactacontracts"
+edition = "2024"
+# authors = ["PactaForge"]
+# license = "MIT"
+
+[dependencies]
+# EVE Frontier world contracts — pin to a stable tag for reproducible builds.
+# Check https://github.com/evefrontier/world-contracts for the latest release.
+World = { git = "https://github.com/evefrontier/world-contracts.git", subdir = "contracts/world", rev = "v0.0.18" }
+
+# Pacta Protocol — local copy with correct deployed address
+pacta = { local = "../../pacta-core-protocol" }
+
+[addresses]
+pactacontracts = "0x0"

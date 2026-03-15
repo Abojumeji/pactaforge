@@ -1,0 +1,4 @@
+move-contracts/pactacontracts/build/
+pacta-core-protocol/.git/
+node_modules/
+.claude/
