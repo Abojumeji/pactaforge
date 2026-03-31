@@ -22,13 +22,13 @@ EVE Frontier's economy is fully player-driven — but off-chain coordination (co
 
 | Object | ID |
 |---|---|
-| **Package** | `0x356221e9174720f980eaefd70a4fa41e5ef9255c12bd3ea2767ac158d6974c67` |
-| **PactaContractsConfig** | `0xe621f73d9f76023bb7c38e79901eb916f9bb1a292ea7efda896be9224dd6343a` |
-| **AdminCap** | `0xbd726b3ad678b486930a8eb1553524e56117abe2adb92a06f20436f94692c0aa` |
-| **Publish Tx** | `GNqtsThrsroJ2NpV6ZbyST6SkkqsJEHFbNAMfyYdwy8X` |
+| **Package** | `0xbfac3030cd03b7263f6f6a0a17cc6caa95fbdec9447cdaa3846cd7362b668973` |
+| **AdminACL** | `0xc4d8dfb694fd8fa5fa87eb8eb68d15d2b36c0d10d54eb9a2cfe7d49c7cb48df3` |
+| **KillmailRegistry** | `0x9a82c6ba5bfc020afc31d85ab364760742099295463975091e10cdb8294f1ab6` |
+| **ObjectRegistry** | `0xbbf588241457eb1078630aac22f45d3e5b7d2dffecf4ae0edb5f1c819c7f1f5f` |
 | **Pacta Protocol** | `0xc69e192b8cc1ace8b785c467970542a2dba7a5c2e21dcde55ad668af997d086f` |
 
-Verify on [Sui Testnet Explorer](https://testnet.suivision.xyz/package/0x356221e9174720f980eaefd70a4fa41e5ef9255c12bd3ea2767ac158d6974c67).
+Verify on [Sui Testnet Explorer](https://testnet.suivision.xyz/package/0xbfac3030cd03b7263f6f6a0a17cc6caa95fbdec9447cdaa3846cd7362b668973).
 
 ---
 

@@ -1,212 +1,324 @@
 /// PactaContracts — trade_escrow.move
 ///
-/// Trustless Trade Escrow. Both parties deposit items/coins into escrow.
-/// Neither can rug — items cross-deliver atomically on settlement.
+/// Trustless Item Trade Escrow for EVE Frontier — powered by Pacta Core Protocol.
 ///
-/// Bitmask: COND_A_DEPOSITED | COND_B_DEPOSITED = 3
+/// Pure item swap (no SUI). Trader A proposes, deposits their Item into a Pacta
+/// Agreement. Trader B accepts, deposits their Item → auto-settle fires immediately.
+/// B claims A's item atomically; A claims B's item in a separate tx.
+///
+/// Neither side can rug:
+///   - A's item is locked the moment they propose
+///   - B's item goes to A after settle (cannot be withdrawn)
+///   - If nobody accepts before expiry, A reclaims their item
+///
+/// The actual EVE Frontier cargo objects move on-chain. The swap is enforced
+/// by the Pacta protocol — not by trust.
 module pactacontracts::trade_escrow;
 
+use sui::{
+    clock::Clock,
+    event,
+};
+use world::{
+    character::Character,
+    in_game_id::TenantItemId,
+    inventory::Item,
+    storage_unit::StorageUnit,
+};
 use pacta::pacta::{Self, Agreement};
-use pactacontracts::pacta_contracts::{Self, AgreementRecord};
-use sui::clock::Clock;
-use sui::coin::Coin;
-use sui::object::ID;
-use sui::sui::SUI;
-use world::character::Character;
-use world::inventory::Item;
-use world::storage_unit::StorageUnit;
+
+// ════════════════════════════════════════════════════════════════════════════
+// Constants
+// ════════════════════════════════════════════════════════════════════════════
+
+const STATUS_PROPOSED:  u8 = 0;
+const STATUS_SETTLED:   u8 = 1;
+const STATUS_CANCELLED: u8 = 2;
+
+/// Mirror pacta.move private constants.
+const COND_A_DEPOSITED: u8 = 1;
+const COND_B_DEPOSITED: u8 = 2;
+const PARTY_A: u8          = 0;
+const PARTY_B: u8          = 1;
 
 // ════════════════════════════════════════════════════════════════════════════
 // Errors
 // ════════════════════════════════════════════════════════════════════════════
 
 #[error(code = 0)]
-const EAlreadyAccepted: vector<u8> = b"Trade already has a counterparty";
-
+const ENotCharacterOwner: vector<u8>       = b"Caller does not own this character";
 #[error(code = 1)]
-const ENotBothDeposited: vector<u8> = b"Both sides must deposit items first";
-
+const ECannotTradeWithSelf: vector<u8>     = b"Cannot propose a trade with your own character";
 #[error(code = 2)]
-const EWrongRecord: vector<u8> = b"TradeEscrow does not match AgreementRecord";
-
+const ETradeExpired: vector<u8>            = b"Trade offer has expired";
 #[error(code = 3)]
-const EInvalidSide: vector<u8> = b"Side must be 0 (party_a) or 1 (party_b)";
+const ETradeNotProposed: vector<u8>        = b"Trade is not in proposed state";
+#[error(code = 4)]
+const EWrongCounterparty: vector<u8>       = b"Trade is designated for a different counterparty";
+#[error(code = 5)]
+const EItemTypeMismatch: vector<u8>        = b"Deposited item type_id does not match what was agreed";
+#[error(code = 6)]
+const EItemQuantityInsufficient: vector<u8> = b"Deposited item quantity is less than agreed";
+#[error(code = 7)]
+const ENotTraderA: vector<u8>              = b"Only trader A can cancel this trade";
+#[error(code = 8)]
+const EWrongAgreement: vector<u8>          = b"Agreement does not belong to this escrow";
 
 // ════════════════════════════════════════════════════════════════════════════
-// TradeEscrow object — one per trade, shared on-chain
+// Events
+// ════════════════════════════════════════════════════════════════════════════
+
+public struct TradeProposed has copy, drop {
+    escrow_id:       ID,
+    agreement_id:    ID,
+    ssu_id:          ID,
+    trader_a_key:    TenantItemId,
+    trader_b_key:    TenantItemId,
+    a_item_type_id:  u64,
+    a_item_quantity: u32,
+    b_item_type_id:  u64,
+    b_item_quantity: u32,
+    expiry_secs:     u64,
+}
+
+public struct TradeSettled has copy, drop {
+    escrow_id:          ID,
+    trader_a_key:       TenantItemId,
+    trader_b_key:       TenantItemId,
+    a_received_type_id: u64,
+    b_received_type_id: u64,
+}
+
+public struct TradeCancelled has copy, drop {
+    escrow_id:    ID,
+    trader_a_key: TenantItemId,
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// TradeEscrow — shared on-chain object, one per trade
 // ════════════════════════════════════════════════════════════════════════════
 
 public struct TradeEscrow has key {
-    id: sui::object::UID,
-    record_id: ID,
-    description: vector<u8>,
-    /// What trader A is offering (item types and quantities).
-    a_item_type_ids: vector<u64>,
-    a_quantities: vector<u32>,
-    a_coin_mist: u64,
-    /// What trader B must deposit.
-    b_item_type_ids: vector<u64>,
-    b_quantities: vector<u32>,
-    b_coin_mist: u64,
-    /// Deposit tracking.
-    a_items_deposited: bool,
-    b_items_deposited: bool,
-    expiry_ms: u64,
+    id:               UID,
+    /// ID of the Pacta Agreement holding both items in escrow.
+    agreement_id:     ID,
+    ssu_id:           ID,
+    trader_a_key:     TenantItemId,
+    trader_a_address: address,
+    a_item_type_id:   u64,
+    a_item_quantity:  u32,
+    trader_b_key:     TenantItemId,
+    b_item_type_id:   u64,
+    b_item_quantity:  u32,
+    expiry_secs:      u64,
+    status:           u8,
 }
 
 // ════════════════════════════════════════════════════════════════════════════
 // 1. Propose trade
 // ════════════════════════════════════════════════════════════════════════════
 
+/// Trader A deposits their Item into a Pacta Agreement and specifies what they want.
+/// The item is locked the moment this call succeeds. Trade is open until expiry.
 public fun propose_trade(
-    storage_unit: &StorageUnit,
-    agreement: &mut Agreement,
-    counterparty: address,
-    a_coin: Coin<SUI>,
-    a_item_type_ids: vector<u64>,
-    a_quantities: vector<u32>,
-    b_item_type_ids: vector<u64>,
-    b_quantities: vector<u32>,
-    b_coin_mist: u64,
-    description: vector<u8>,
-    expiry_ms: u64,
-    clock: &Clock,
-    ctx: &mut TxContext,
+    storage_unit:        &StorageUnit,
+    trader_a_character:  &Character,
+    trader_b_character:  &Character,   // counterparty — provides key + wallet address
+    a_item:              Item,
+    b_item_type_id:      u64,
+    b_item_quantity:     u32,
+    expiry_secs:         u64,
+    clock:               &Clock,
+    ctx:                 &mut TxContext,
 ) {
-    let a_coin_amount = a_coin.value();
-    let ssu_id = sui::object::id(storage_unit);
-    let agreement_id = sui::object::id(agreement);
+    assert!(trader_a_character.character_address() == ctx.sender(), ENotCharacterOwner);
 
-    let record_id = pacta_contracts::create_record(
-        ssu_id,
-        agreement_id,
-        counterparty,
-        b"trade",
+    let trader_a_key   = trader_a_character.key();
+    let trader_b_key   = trader_b_character.key();
+    let trader_b_addr  = trader_b_character.character_address();
+    assert!(trader_a_key != trader_b_key, ECannotTradeWithSelf);
+
+    let now_secs = clock.timestamp_ms() / 1000;
+    assert!(expiry_secs > now_secs, ETradeExpired);
+
+    let ssu_id         = object::id(storage_unit);
+    let a_item_type_id = a_item.type_id();
+    let a_item_quantity= a_item.quantity();
+    let expiry_ms      = expiry_secs * 1000;
+
+    // Create Pacta Agreement:
+    //   party_a = trader A (Alice)  — deposits Item_A
+    //   party_b = trader B (Bob)    — deposits Item_B
+    //   condition = COND_A_DEPOSITED | COND_B_DEPOSITED (0x03)
+    //   Pure item swap — no SUI. Auto-settle fires when both items are in.
+    let mut agreement = pacta::create_agreement(
+        ctx.sender(),
+        trader_b_addr,
+        @0x0,                                   // no arbiter
+        COND_A_DEPOSITED | COND_B_DEPOSITED,    // 0x03
+        b"trade_escrow",
+        expiry_ms,
+        0,                                      // immediate claims after settle
+        b"EVE Frontier Item Swap",
+        clock,
         ctx,
     );
 
-    // Deposit trader A's coin leg → COND_A_DEPOSITED.
-    pacta::deposit_coin<SUI>(agreement, a_coin, clock, ctx);
+    // Trader A (party_a) deposits Item_A — sets a_deposited = true
+    pacta::deposit_object<Item>(&mut agreement, a_item, clock, ctx);
+
+    let agreement_id = object::id(&agreement);
 
     let escrow = TradeEscrow {
-        id: sui::object::new(ctx),
-        record_id,
-        description,
-        a_item_type_ids,
-        a_quantities,
-        a_coin_mist: a_coin_amount,
-        b_item_type_ids,
-        b_quantities,
-        b_coin_mist,
-        a_items_deposited: false,
-        b_items_deposited: false,
-        expiry_ms,
-    };
-    sui::transfer::share_object(escrow);
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// 2. Accept and deposit coin leg (trader B)
-// ════════════════════════════════════════════════════════════════════════════
-
-public fun accept_and_deposit(
-    escrow: &mut TradeEscrow,
-    record: &mut AgreementRecord,
-    agreement: &mut Agreement,
-    b_coin: Coin<SUI>,
-    clock: &Clock,
-    ctx: &mut TxContext,
-) {
-    assert!(sui::object::id(record) == escrow.record_id, EWrongRecord);
-    assert!(!escrow.a_items_deposited && !escrow.b_items_deposited, EAlreadyAccepted);
-
-    // Register trader B.
-    pacta_contracts::accept_record(record, agreement, ctx);
-
-    // Deposit trader B's coin leg → COND_B_DEPOSITED.
-    pacta::deposit_coin<SUI>(agreement, b_coin, clock, ctx);
-
-    // Attempt coin settlement immediately.
-    let receipt = pacta::settle_with_receipt(agreement, clock, ctx);
-    pacta::consume_settlement_receipt(receipt);
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// 3. Deposit items (both parties)
-// ════════════════════════════════════════════════════════════════════════════
-
-/// `side`: 0 = trader A depositing, 1 = trader B depositing.
-public fun deposit_trade_item(
-    escrow: &mut TradeEscrow,
-    record: &AgreementRecord,
-    storage_unit: &mut StorageUnit,
-    character: &Character,
-    item: Item,
-    side: u8,
-    ctx: &mut TxContext,
-) {
-    assert!(sui::object::id(record) == escrow.record_id, EWrongRecord);
-    assert!(side == 0 || side == 1, EInvalidSide);
-
-    if (side == 0) {
-        pacta_contracts::assert_party_a(record, ctx);
-    } else {
-        pacta_contracts::assert_party_b(record, ctx);
+        id: object::new(ctx),
+        agreement_id,
+        ssu_id,
+        trader_a_key,
+        trader_a_address: ctx.sender(),
+        a_item_type_id,
+        a_item_quantity,
+        trader_b_key,
+        b_item_type_id,
+        b_item_quantity,
+        expiry_secs,
+        status: STATUS_PROPOSED,
     };
 
-    pacta_contracts::deposit_item_to_vault(record, storage_unit, character, item, ctx);
+    event::emit(TradeProposed {
+        escrow_id: object::id(&escrow),
+        agreement_id,
+        ssu_id,
+        trader_a_key,
+        trader_b_key,
+        a_item_type_id,
+        a_item_quantity,
+        b_item_type_id,
+        b_item_quantity,
+        expiry_secs,
+    });
 
-    if (side == 0) { escrow.a_items_deposited = true }
-    else           { escrow.b_items_deposited = true };
+    transfer::public_share_object(agreement);
+    transfer::share_object(escrow);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 4. Settle item leg — cross-deliver
+// 2. Accept and settle — atomic swap (B's half)
 // ════════════════════════════════════════════════════════════════════════════
 
-public fun settle_item_trade(
-    escrow: &TradeEscrow,
-    record: &AgreementRecord,
-    storage_unit: &mut StorageUnit,
-    character_a: &Character,
-    character_b: &Character,
-    a_type_id: u64, a_qty: u32,
-    b_type_id: u64, b_qty: u32,
-    ctx: &mut TxContext,
+/// Trader B deposits their Item. Auto-settle fires immediately (both deposits in).
+/// B claims A's item atomically in this same call.
+/// A calls claim_trader_a() in a separate tx to receive B's item.
+public fun accept_and_settle(
+    escrow:             &mut TradeEscrow,
+    agreement:          &mut Agreement,
+    trader_b_character: &Character,
+    b_item:             Item,
+    clock:              &Clock,
+    ctx:                &mut TxContext,
 ) {
-    assert!(sui::object::id(record) == escrow.record_id, EWrongRecord);
-    assert!(escrow.a_items_deposited && escrow.b_items_deposited, ENotBothDeposited);
+    assert!(trader_b_character.character_address() == ctx.sender(), ENotCharacterOwner);
+    assert!(escrow.status == STATUS_PROPOSED, ETradeNotProposed);
+    assert!(trader_b_character.key() == escrow.trader_b_key, EWrongCounterparty);
+    assert!(object::id(agreement) == escrow.agreement_id, EWrongAgreement);
 
-    // Give A's item to B.
-    pacta_contracts::release_item_to_counterparty(
-        record, storage_unit, character_b, a_type_id, a_qty, ctx,
-    );
-    // Give B's item to A.
-    pacta_contracts::release_item_to_counterparty(
-        record, storage_unit, character_a, b_type_id, b_qty, ctx,
-    );
+    let now_secs = clock.timestamp_ms() / 1000;
+    assert!(now_secs < escrow.expiry_secs, ETradeExpired);
+
+    // ── Game verification — B's item must match A's specified terms ────────
+    assert!(b_item.type_id() == escrow.b_item_type_id,     EItemTypeMismatch);
+    assert!(b_item.quantity() >= escrow.b_item_quantity,   EItemQuantityInsufficient);
+    // ──────────────────────────────────────────────────────────────────────
+
+    let a_received_type_id = b_item.type_id();
+    let b_received_type_id = escrow.a_item_type_id;
+
+    escrow.status = STATUS_SETTLED;
+
+    // Trader B (party_b) deposits Item_B → sets b_deposited = true
+    // → COND_A_DEPOSITED & COND_B_DEPOSITED both met → auto-settle fires
+    // → a_recipient = party_b (Bob), b_recipient = party_a (Alice)
+    pacta::deposit_object<Item>(agreement, b_item, clock, ctx);
+
+    // B is a_recipient → claim A's item (PARTY_A, index 0) immediately
+    let item_a: Item = pacta::claim_object<Item>(agreement, PARTY_A, 0, clock, ctx);
+
+    event::emit(TradeSettled {
+        escrow_id:          object::id(escrow),
+        trader_a_key:       escrow.trader_a_key,
+        trader_b_key:       escrow.trader_b_key,
+        a_received_type_id,
+        b_received_type_id,
+    });
+
+    // Deliver A's item to trader B
+    transfer::public_transfer(item_a, ctx.sender());
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// Cancellation
+// 3. Trader A claims B's item
 // ════════════════════════════════════════════════════════════════════════════
 
+/// After settlement, Alice claims the Item that Bob deposited.
+/// After settle: b_recipient = party_a (Alice) → Alice claims PARTY_B's item.
+public fun claim_trader_a(
+    escrow:             &mut TradeEscrow,
+    agreement:          &mut Agreement,
+    trader_a_character: &Character,
+    clock:              &Clock,
+    ctx:                &mut TxContext,
+) {
+    assert!(trader_a_character.character_address() == ctx.sender(), ENotCharacterOwner);
+    assert!(trader_a_character.key() == escrow.trader_a_key, ENotTraderA);
+    assert!(object::id(agreement) == escrow.agreement_id, EWrongAgreement);
+
+    // Alice is b_recipient → claim courier's (PARTY_B) item at index 0
+    let item_b: Item = pacta::claim_object<Item>(agreement, PARTY_B, 0, clock, ctx);
+    transfer::public_transfer(item_b, ctx.sender());
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 4. Cancel trade — trader A reclaims after expiry
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Cancel after expiry — A reclaims their locked Item via Pacta cancel_expired.
 public fun cancel_trade(
-    escrow: &TradeEscrow,
-    record: &AgreementRecord,
-    agreement: &mut Agreement,
-    ctx: &mut TxContext,
+    escrow:             &mut TradeEscrow,
+    agreement:          &mut Agreement,
+    trader_a_character: &Character,
+    clock:              &Clock,
+    ctx:                &mut TxContext,
 ) {
-    assert!(sui::object::id(record) == escrow.record_id, EWrongRecord);
-    pacta_contracts::cancel_agreement(record, agreement, ctx);
+    assert!(trader_a_character.character_address() == ctx.sender(), ENotCharacterOwner);
+    assert!(trader_a_character.key() == escrow.trader_a_key, ENotTraderA);
+    assert!(escrow.status == STATUS_PROPOSED, ETradeNotProposed);
+    assert!(object::id(agreement) == escrow.agreement_id, EWrongAgreement);
+
+    escrow.status = STATUS_CANCELLED;
+
+    // Permissionless cancel after expiry_ms
+    pacta::cancel_expired(agreement, clock, ctx);
+
+    // After cancel: a_recipient = party_a (Alice) → Alice reclaims her item
+    let item_a: Item = pacta::claim_object<Item>(agreement, PARTY_A, 0, clock, ctx);
+
+    event::emit(TradeCancelled {
+        escrow_id:    object::id(escrow),
+        trader_a_key: escrow.trader_a_key,
+    });
+    transfer::public_transfer(item_a, escrow.trader_a_address);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
 // View functions
 // ════════════════════════════════════════════════════════════════════════════
 
-public fun trade_description(e: &TradeEscrow): vector<u8>    { e.description }
-public fun trade_a_deposited(e: &TradeEscrow): bool          { e.a_items_deposited }
-public fun trade_b_deposited(e: &TradeEscrow): bool          { e.b_items_deposited }
-public fun trade_expiry(e: &TradeEscrow): u64                { e.expiry_ms }
-public fun trade_record_id(e: &TradeEscrow): ID              { e.record_id }
+public fun trade_status(e: &TradeEscrow): u8               { e.status }
+public fun trade_agreement_id(e: &TradeEscrow): ID         { e.agreement_id }
+public fun trade_ssu_id(e: &TradeEscrow): ID               { e.ssu_id }
+public fun trade_trader_a_key(e: &TradeEscrow): TenantItemId{ e.trader_a_key }
+public fun trade_trader_b_key(e: &TradeEscrow): TenantItemId{ e.trader_b_key }
+public fun trade_a_item_type(e: &TradeEscrow): u64         { e.a_item_type_id }
+public fun trade_a_item_qty(e: &TradeEscrow): u32          { e.a_item_quantity }
+public fun trade_b_item_type(e: &TradeEscrow): u64         { e.b_item_type_id }
+public fun trade_b_item_qty(e: &TradeEscrow): u32          { e.b_item_quantity }
+public fun trade_expiry(e: &TradeEscrow): u64              { e.expiry_secs }
